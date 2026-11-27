@@ -24,6 +24,10 @@
     .\fb-yt.ps1 "https://www.youtube.com/watch?v=jfKfPfyJRdk" -Play      # live-радио, сразу играть
     .\fb-yt.ps1 "<url>" -Playlist p1 -Replace -Play                      # в плейлист p1, очистив его
 
+  С любого компа/телефона в сети:
+    http://<IP сервера>:8899   — вставить ссылку, нажать «Добавить»
+    (там же закладка «▶ в foobar» — жмёшь её на странице YouTube)
+
   Прочее:
     .\fb-yt.ps1 -Update     # обновить yt-dlp (делать, когда YouTube перестаёт играть)
     .\fb-yt.ps1 -Serve      # запустить прокси вручную в этом окне (для отладки)
@@ -44,6 +48,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 $ProgressPreference = 'SilentlyContinue'   # без этого Invoke-WebRequest в PS 5.1 качает в разы медленнее
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -155,8 +160,15 @@ if ($Setup) {
     $cmd = "@powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" %*"
     [IO.File]::WriteAllText((Join-Path $env:windir 'yt.cmd'), $cmd, [Text.Encoding]::ASCII)
 
-    Write-Log "Готово. Прокси запущен на http://127.0.0.1:$Port (задача '$TaskName')."
-    Write-Log 'Теперь в любом окне:  yt "<ссылка YouTube>" -Play'
+    # доступ к веб-странице с других компов, только из локальной сети
+    Get-NetFirewallRule -DisplayName $TaskName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    New-NetFirewallRule -DisplayName $TaskName -Direction Inbound -Protocol TCP -LocalPort $Port `
+        -RemoteAddress LocalSubnet -Action Allow -Profile Any | Out-Null
+
+    $ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress
+    Write-Log "Готово. Прокси запущен (задача '$TaskName')."
+    Write-Log "С любого компа/телефона в сети:  http://${ip}:$Port"
+    Write-Log 'На сервере в любом окне:         yt "<ссылка YouTube>" -Play'
     return
 }
 
@@ -171,7 +183,56 @@ if ($Update) {
 # ---------------------------------------------------------------- -Serve (прокси)
 if ($Serve) {
     $handler = {
-        param($ctx, $YtDlp, $Ffmpeg, $YtArgs, $Cache, $LogFile)
+        param($ctx, $YtDlp, $Ffmpeg, $YtArgs, $Cache, $LogFile, $Self, $Foobar)
+
+        function Send-Html($res, [string]$html) {
+            $b = [Text.Encoding]::UTF8.GetBytes($html)
+            $res.ContentType = 'text/html; charset=utf-8'
+            $res.ContentLength64 = $b.Length
+            $res.OutputStream.Write($b, 0, $b.Length)
+            $res.Close()
+        }
+        function Get-HtmlText([string]$s) { [Net.WebUtility]::HtmlEncode($s) }
+        # параметры запроса в UTF-8 (HttpListener по умолчанию декодирует не в UTF-8 — ломает кириллицу)
+        function Get-Q($req, [string]$name) {
+            foreach ($kv in $req.Url.Query.TrimStart('?').Split('&')) {
+                $k, $v = $kv.Split('=', 2)
+                if ($k -eq $name) { return [Uri]::UnescapeDataString(("$v").Replace('+', ' ')) }
+            }
+            ''
+        }
+
+        function Get-Page([string]$hostName, [string]$msg, [string]$url, [string]$pl) {
+            $pls = try { (Invoke-RestMethod "$Foobar/api/playlists" -UseBasicParsing -TimeoutSec 5).playlists } catch { @() }
+            $opts = ($pls | ForEach-Object { "<option value=""$(Get-HtmlText $_.title)"">$(Get-HtmlText $_.id)</option>" }) -join ''
+            if (-not $pl) { $pl = 'YouTube' }
+            $bm = "javascript:location='http://$hostName/?url='+encodeURIComponent(location.href)"
+            @"
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YouTube → foobar</title><style>
+body{font:16px system-ui,Segoe UI,sans-serif;max-width:640px;margin:32px auto;padding:0 16px;background:#16181d;color:#e6e6e6}
+h1{font-size:22px} input[type=text]{width:100%;box-sizing:border-box;padding:12px;font-size:16px;border-radius:8px;border:1px solid #444;background:#0f1115;color:#fff}
+label{display:block;margin:14px 0 6px;color:#aaa} .row{display:flex;gap:18px;margin:14px 0;flex-wrap:wrap}
+.row label{display:flex;gap:6px;margin:0;color:#e6e6e6;align-items:center}
+button{padding:12px 22px;font-size:16px;border:0;border-radius:8px;background:#e33;color:#fff;cursor:pointer}
+pre{background:#0f1115;padding:12px;border-radius:8px;white-space:pre-wrap;font-size:13px}
+a.bm{display:inline-block;padding:6px 12px;border:1px dashed #888;border-radius:6px;color:#fff;text-decoration:none}
+small{color:#888}</style></head><body>
+<h1>YouTube → foobar2000</h1>
+<form action="/add" method="get">
+<label>Ссылка YouTube (видео, плейлист, эфир, YouTube Music)</label>
+<input type="text" name="url" value="$(Get-HtmlText $url)" placeholder="https://www.youtube.com/..." autofocus required>
+<label>Плейлист foobar</label>
+<input type="text" name="pl" value="$(Get-HtmlText $pl)" list="pls"><datalist id="pls">$opts</datalist>
+<div class="row"><label><input type="checkbox" name="replace" value="1"> очистить плейлист</label>
+<label><input type="checkbox" name="play" value="1" checked> сразу играть</label></div>
+<button type="submit">Добавить</button></form>
+$(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
+<p><small>Закладка: перетащи на панель закладок → на странице YouTube нажми её, ссылка подставится сама:</small><br>
+<a class="bm" href="$bm">▶ в foobar</a></p>
+</body></html>
+"@
+        }
 
         function Log([string]$m) {
             try { [IO.File]::AppendAllText($LogFile, ('{0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), $m) + "`r`n", [Text.Encoding]::UTF8) } catch {}
@@ -194,6 +255,41 @@ if ($Serve) {
         $seg = $req.Url.AbsolutePath.Trim('/').Split('/')
         $id = if ($seg.Count -ge 2) { $seg[1] } else { '' }
         try {
+            $hostName = $req.Headers['Host']
+            if ($seg[0] -eq '') {
+                # главная страница: форма добавления
+                Send-Html $res (Get-Page $hostName '' (Get-Q $req 'url') '')
+                return
+            }
+            if ($seg[0] -eq 'add') {
+                $url  = "$((Get-Q $req 'url'))".Trim()
+                $pl   = "$((Get-Q $req 'pl'))".Trim()
+                if (-not $pl) { $pl = 'YouTube' }
+                # строгая проверка: в командную строку попадает только чистая ссылка YouTube и простое имя плейлиста
+                if ($url -notmatch '^https?://((www|m|music)\.)?(youtube\.com|youtu\.be)/[^\s"\\]*$') {
+                    Send-Html $res (Get-Page $hostName 'Это не похоже на ссылку YouTube.' $url $pl); return
+                }
+                if ($pl -notmatch '^[\w \-\.]{1,60}$') {
+                    Send-Html $res (Get-Page $hostName 'Имя плейлиста: только буквы, цифры, пробел, - _ .' $url $pl); return
+                }
+                $a = "-NoProfile -ExecutionPolicy Bypass -File `"$Self`" `"$url`" -Playlist `"$pl`""
+                if ((Get-Q $req 'replace') -eq '1') { $a += ' -Replace' }
+                if ((Get-Q $req 'play') -eq '1')    { $a += ' -Play' }
+                Log "web  $($req.RemoteEndPoint.Address)  $url -> $pl"
+                $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', $a
+                $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+                $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+                $p = [Diagnostics.Process]::Start($psi)
+                $errTask = $p.StandardError.ReadToEndAsync()
+                $out = $p.StandardOutput.ReadToEnd()
+                [void]$p.WaitForExit(600000)
+                $msg = ($out + "`n" + $errTask.Result).Trim()
+                if (-not $msg) { $msg = 'Готово.' }
+                Send-Html $res (Get-Page $hostName $msg '' $pl)
+                return
+            }
+
             if ($id -notmatch '^[\w-]{11}$') { $res.StatusCode = 404; $res.Close(); return }
 
             if ($seg[0] -eq 'yt') {
@@ -229,18 +325,18 @@ if ($Serve) {
     }.ToString()
 
     $listener = New-Object Net.HttpListener
-    $listener.Prefixes.Add("http://127.0.0.1:$Port/")
+    $listener.Prefixes.Add("http://+:$Port/")   # все интерфейсы (нужны права админа/SYSTEM)
     $listener.Start()
     $pool = [runspacefactory]::CreateRunspacePool(1, 24); $pool.Open()
     $cache = [hashtable]::Synchronized(@{})
     $jobs = New-Object Collections.ArrayList
     $ytArgs = Get-YtArgs
-    Write-Log "Прокси слушает http://127.0.0.1:$Port/"
+    Write-Log "Прокси слушает http://*:$Port/"
 
     while ($listener.IsListening) {
         $ctx = $listener.GetContext()
         $ps = [powershell]::Create(); $ps.RunspacePool = $pool
-        [void]$ps.AddScript($handler).AddArgument($ctx).AddArgument($YtDlp).AddArgument($Ffmpeg).AddArgument($ytArgs).AddArgument($cache).AddArgument($LogFile)
+        [void]$ps.AddScript($handler).AddArgument($ctx).AddArgument($YtDlp).AddArgument($Ffmpeg).AddArgument($ytArgs).AddArgument($cache).AddArgument($LogFile).AddArgument($PSCommandPath).AddArgument($Foobar)
         [void]$jobs.Add(@{ PS = $ps; H = $ps.BeginInvoke() })
         foreach ($j in @($jobs | Where-Object { $_.H.IsCompleted })) {
             try { $j.PS.EndInvoke($j.H) | Out-Null } catch {}
