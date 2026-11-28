@@ -303,6 +303,8 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
                 $url  = "$((Get-Q $req 'url'))".Trim()
                 $pl   = "$((Get-Q $req 'pl'))".Trim()
                 if (-not $pl) { $pl = 'YouTube' }
+                # ссылку часто копируют без https:// (youtube.com/watch?..., www.youtu.be/...) — дописываем
+                if ($url -notmatch '^[a-z]+://') { $url = 'https://' + $url }
                 # строгая проверка: в командную строку попадает только чистая ссылка YouTube и простое имя плейлиста
                 if ($url -notmatch '^https?://((www|m|music)\.)?(youtube\.com|youtu\.be)/[^\s"\\]*$') {
                     Send-Html $res (Get-Page $hostName 'Это не похоже на ссылку YouTube.' $url $pl); return
