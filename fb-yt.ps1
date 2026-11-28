@@ -270,8 +270,14 @@ if ($Serve) {
             if (-not $pl) { $pl = 'YouTube' }
             $bm = "javascript:location='http://$hostName/?url='+encodeURIComponent(location.href)"
             if (Test-Path $Cookies) {
-                $cookieState = '<b style="color:#4c4">загружены</b> (' + (Get-Item $Cookies).LastWriteTime.ToString('dd.MM HH:mm') + ')'
-                $cookieOpen = ''
+                $ck = [IO.File]::ReadAllText($Cookies)
+                if ($ck -match "\tLOGIN_INFO\t" -and $ck -match "\tSAPISID\t") {
+                    $cookieState = '<b style="color:#4c4">загружены</b> (' + (Get-Item $Cookies).LastWriteTime.ToString('dd.MM HH:mm') + ')'
+                    $cookieOpen = ''
+                } else {
+                    $cookieState = '<b style="color:#e55">без входа в аккаунт</b> &mdash; YouTube их не примет, загрузи заново'
+                    $cookieOpen = ' open'
+                }
             } else {
                 $cookieState = '<b style="color:#e55">нет</b> &mdash; без них YouTube может требовать вход (&laquo;not a bot&raquo;)'
                 $cookieOpen = ' open'
@@ -369,8 +375,13 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
                 $c = ''
                 foreach ($kv in $body.Split('&')) { $k, $v = $kv.Split('=', 2); if ($k -eq 'c') { $c = [Net.WebUtility]::UrlDecode("$v") } }
                 $ok = @($c -split "`r?`n" | Where-Object { $_ -match '^(#HttpOnly_)?\.?(www\.)?(youtube|google)\.com\t' }).Count
+                $names = @($c -split "`r?`n" | Where-Object { $_ -match "\t" } | ForEach-Object { ($_ -split "`t")[5] })
+                $missing = @('LOGIN_INFO', 'SAPISID' | Where-Object { $names -notcontains $_ })
                 if ($ok -lt 3) {
                     $m = 'Не похоже на cookies.txt с YouTube (нужен формат Netscape, строки с .youtube.com).'
+                } elseif ($missing.Count) {
+                    $m = "В этих cookies нет входа в аккаунт (не хватает: $($missing -join ', ')). YouTube их не примет.`n" +
+                         "Выгрузи заново: приватное окно → войти в YouTube → открыть youtube.com/robots.txt → Export → закрыть окно, НЕ выходя из аккаунта."
                 } else {
                     [IO.File]::WriteAllText($Cookies, ($c -replace "`r?`n", "`n"), (New-Object Text.UTF8Encoding $false))
                     foreach ($k in @($Cache.Keys)) { if ($k -notlike '__*') { $Cache.Remove($k) } }   # новые cookies — пробуем треки заново
