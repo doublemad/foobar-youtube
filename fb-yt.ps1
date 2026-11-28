@@ -431,10 +431,64 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
             if ($id -notmatch '^[\w-]{11}$') { $res.StatusCode = 404; $res.Close(); return }
 
             if ($seg[0] -eq 'yt') {
-                # обычное видео: отдаём свежую прямую ссылку на m4a-аудио
-                $res.Redirect((Resolve-Yt $id 'bestaudio[ext=m4a]/140/18' 240))
-                $res.Close()
-                Log "yt   $id"
+                # Обычное видео: сами качаем m4a с YouTube кусками по 4 МБ и отдаём foobar.
+                # Редирект не годится: большой файл одним запросом YouTube тормозит/рвёт, и foobar зависает.
+                # Поддерживаем Range — в foobar работают перемотка и длительность.
+                $fmt = 'bestaudio[ext=m4a]/140/18'
+                $ua  = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
+                function Open-Range([string]$u, [long]$a, [long]$b) {
+                    $w = [Net.HttpWebRequest]::Create($u)
+                    $w.UserAgent = $ua; $w.Timeout = 30000; $w.ReadWriteTimeout = 30000
+                    $w.AddRange($a, $b)
+                    $w.GetResponse()
+                }
+                function Renew { $Cache.Remove("$fmt|$id"); Resolve-Yt $id $fmt 240 }   # ссылка протухла — берём новую
+
+                $src = Resolve-Yt $id $fmt 240
+                $total = 0L
+                if ($src -match '[?&]clen=(\d+)') { $total = [long]$matches[1] }
+                if (-not $total) {
+                    try { $r0 = Open-Range $src 0 0 } catch { $src = Renew; $r0 = Open-Range $src 0 0 }
+                    if ("$($r0.Headers['Content-Range'])" -match '/(\d+)$') { $total = [long]$matches[1] }
+                    $r0.Close()
+                }
+                if (-not $total) { throw "не удалось узнать размер файла $id" }
+
+                $from = 0L; $to = $total - 1; $partial = $false
+                if ("$($req.Headers['Range'])" -match '^bytes=(\d*)-(\d*)') {
+                    if ($matches[1]) { $from = [long]$matches[1]; if ($matches[2]) { $to = [Math]::Min([long]$matches[2], $total - 1) } }
+                    elseif ($matches[2]) { $from = [Math]::Max(0L, $total - [long]$matches[2]) }
+                    $partial = $true
+                }
+                if ($from -ge $total) { $res.StatusCode = 416; $res.AddHeader('Content-Range', "bytes */$total"); $res.Close(); return }
+
+                $res.ContentType = 'audio/mp4'
+                $res.AddHeader('Accept-Ranges', 'bytes')
+                if ($partial) { $res.StatusCode = 206; $res.AddHeader('Content-Range', "bytes $from-$to/$total") }
+                $res.ContentLength64 = $to - $from + 1
+                if ($req.HttpMethod -eq 'HEAD') { $res.Close(); return }
+                Log ("yt   $id  {0}-{1} из {2:N1} МБ" -f $from, $to, ($total / 1MB))
+
+                $out = $res.OutputStream; $buf = New-Object byte[] 65536
+                $pos = $from; $renewed = $false
+                try {
+                    while ($pos -le $to) {
+                        $end = [Math]::Min($pos + 4MB - 1, $to)
+                        try { $up = Open-Range $src $pos $end }
+                        catch { if ($renewed) { throw }; $renewed = $true; $src = Renew; continue }
+                        $before = $pos
+                        $s = $up.GetResponseStream()
+                        try { while (($n = $s.Read($buf, 0, $buf.Length)) -gt 0) { $out.Write($buf, 0, $n); $pos += $n } }
+                        finally { $s.Close(); $up.Close() }
+                        if ($pos -eq $before) { throw "YouTube вернул пустой ответ на $pos" }
+                    }
+                    $res.Close()
+                } catch {
+                    # foobar закрыл соединение (перемотка, следующий трек) — это нормально, не ошибка
+                    $ex = $_.Exception; while ($ex.InnerException) { $ex = $ex.InnerException }
+                    if ($ex -is [Net.HttpListenerException] -or $ex -is [ObjectDisposedException]) { try { $res.Abort() } catch {}; return }
+                    throw
+                }
             }
             elseif ($seg[0] -eq 'live') {
                 # эфир: HLS -> ffmpeg -> MP3-поток
