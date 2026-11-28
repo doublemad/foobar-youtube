@@ -315,17 +315,43 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
         function Resolve-Yt([string]$id, [string]$fmt, [int]$ttlMin) {
             $key = "$fmt|$id"
             $c = $Cache[$key]
-            if ($c -and $c.Until -gt (Get-Date)) { return $c.Url }
-            $ya = $YtArgs
-            if ((Test-Path $Cookies) -and $ya -notmatch '--cookies') { $ya += " --cookies `"$Cookies`"" }
-            $psi = New-Object Diagnostics.ProcessStartInfo $YtDlp, "$ya --no-playlist -g -f `"$fmt`" `"https://www.youtube.com/watch?v=$id`""
-            $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
-            $p = [Diagnostics.Process]::Start($psi)
-            $out = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
-            $u = ($out -split "`r?`n" | Where-Object { $_ -like 'http*' } | Select-Object -First 1)
-            if (-not $u) { throw "yt-dlp не вернул ссылку для $id" }
-            $Cache[$key] = @{ Url = $u; Until = (Get-Date).AddMinutes($ttlMin) }
-            $u
+            if ($c -and $c.Until -gt (Get-Date)) {
+                if ($c.Fail) { throw "пропуск $id (недавно не удалось: $($c.Fail))" }
+                return $c.Url
+            }
+            # К YouTube — строго по одному запросу и не чаще раза в 3 с: когда foobar
+            # проверяет сразу десятки треков, лавина запросов ведёт к «confirm you're not a bot».
+            $lock = $Cache['__lock']
+            [Threading.Monitor]::Enter($lock)
+            try {
+                $c = $Cache[$key]   # пока ждали очередь, этот трек мог уже получить другой запрос
+                if ($c -and $c.Until -gt (Get-Date)) {
+                    if ($c.Fail) { throw "пропуск $id (недавно не удалось: $($c.Fail))" }
+                    return $c.Url
+                }
+                $wait = 3000 - ((Get-Date) - $Cache['__last']).TotalMilliseconds
+                if ($wait -gt 0) { Start-Sleep -Milliseconds ([int]$wait) }
+                $ya = $YtArgs
+                if ((Test-Path $Cookies) -and $ya -notmatch '--cookies') { $ya += " --cookies `"$Cookies`"" }
+                $psi = New-Object Diagnostics.ProcessStartInfo $YtDlp, "$ya --no-playlist -g -f `"$fmt`" `"https://www.youtube.com/watch?v=$id`""
+                $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+                $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+                $p = [Diagnostics.Process]::Start($psi)
+                $errTask = $p.StandardError.ReadToEndAsync()
+                $out = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+                $Cache['__last'] = Get-Date
+                $u = ($out -split "`r?`n" | Where-Object { $_ -like 'http*' } | Select-Object -First 1)
+                if (-not $u) {
+                    $why = ($errTask.Result -split "`r?`n" | Where-Object { $_ -like 'ERROR*' } | Select-Object -Last 1)
+                    if (-not $why) { $why = 'нет ссылки' }
+                    $why = $why.Substring(0, [Math]::Min(160, $why.Length))
+                    $Cache[$key] = @{ Fail = $why; Until = (Get-Date).AddMinutes(10) }   # 10 мин не долбим этот трек
+                    throw "yt-dlp для ${id}: $why"
+                }
+                $Cache[$key] = @{ Url = $u; Until = (Get-Date).AddMinutes($ttlMin) }
+                $u
+            } finally { [Threading.Monitor]::Exit($lock) }
         }
 
         $req = $ctx.Request; $res = $ctx.Response
@@ -347,7 +373,7 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
                     $m = 'Не похоже на cookies.txt с YouTube (нужен формат Netscape, строки с .youtube.com).'
                 } else {
                     [IO.File]::WriteAllText($Cookies, ($c -replace "`r?`n", "`n"), (New-Object Text.UTF8Encoding $false))
-                    $Cache.Clear()
+                    foreach ($k in @($Cache.Keys)) { if ($k -notlike '__*') { $Cache.Remove($k) } }   # новые cookies — пробуем треки заново
                     Log "web  $($req.RemoteEndPoint.Address)  cookies обновлены ($ok строк)"
                     $m = "Cookies сохранены ($ok строк YouTube/Google). Можно добавлять ссылки."
                 }
@@ -427,6 +453,8 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
     $listener.Start()
     $pool = [runspacefactory]::CreateRunspacePool(1, 24); $pool.Open()
     $cache = [hashtable]::Synchronized(@{})
+    $cache['__lock'] = New-Object Object
+    $cache['__last'] = [datetime]::MinValue
     $jobs = New-Object Collections.ArrayList
     $ytArgs = Get-YtArgs
     Write-Log "Прокси слушает http://*:$Port/"
