@@ -76,7 +76,7 @@ function Invoke-Exe([string]$Exe, [string]$ArgLine) {
     $p = [Diagnostics.Process]::Start($psi)
     $out = $p.StandardOutput.ReadToEnd()
     $p.WaitForExit()
-    , ($out -split "`r?`n" | Where-Object { $_ })
+    , @($out -split "`r?`n" | Where-Object { $_ })
 }
 
 function Get-YtArgs {
