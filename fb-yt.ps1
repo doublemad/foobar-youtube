@@ -28,6 +28,10 @@
     http://<IP сервера>:8899   — вставить ссылку, нажать «Добавить»
     (там же закладка «▶ в foobar» — жмёшь её на странице YouTube)
 
+  YouTube пишет "Sign in to confirm you're not a bot":
+    на странице http://<IP сервера>:8899 раскрой «Cookies YouTube» и вставь cookies.txt
+    (или положи файл как C:\fb-yt\cookies.txt)
+
   Прочее:
     .\fb-yt.ps1 -Update     # обновить yt-dlp (делать, когда YouTube перестаёт играть)
     .\fb-yt.ps1 -Serve      # запустить прокси вручную в этом окне (для отладки)
@@ -48,6 +52,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Url -eq '@env')      { $Url = $env:FBYT_URL }       # вызов с веб-страницы
+if ($Playlist -eq '@env') { $Playlist = $env:FBYT_PL }
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 $ProgressPreference = 'SilentlyContinue'   # без этого Invoke-WebRequest в PS 5.1 качает в разы медленнее
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -58,6 +64,7 @@ $YtDlp    = Join-Path $Bin 'yt-dlp.exe'
 $Deno     = Join-Path $Bin 'deno.exe'
 $Ffmpeg   = Join-Path $Bin 'ffmpeg.exe'
 $LogFile  = Join-Path $Root 'fb-yt.log'
+$Cookies  = Join-Path $Root 'cookies.txt'   # cookies YouTube — против "Sign in to confirm you are not a bot"
 $TaskName = 'foobar-youtube-proxy'
 
 function Write-Log([string]$m) {
@@ -82,6 +89,7 @@ function Invoke-Exe([string]$Exe, [string]$ArgLine) {
 function Get-YtArgs {
     $a = '--no-warnings --encoding utf-8'
     if (Test-Path $Deno) { $a += " --js-runtimes `"deno:$Deno`"" }
+    if (Test-Path $Cookies) { $a += " --cookies `"$Cookies`"" }
     $a
 }
 
@@ -183,7 +191,7 @@ if ($Update) {
 # ---------------------------------------------------------------- -Serve (прокси)
 if ($Serve) {
     $handler = {
-        param($ctx, $YtDlp, $Ffmpeg, $YtArgs, $Cache, $LogFile, $Self, $Foobar)
+        param($ctx, $YtDlp, $Ffmpeg, $YtArgs, $Cache, $LogFile, $Self, $Foobar, $Cookies)
 
         function Send-Html($res, [string]$html) {
             $b = [Text.Encoding]::UTF8.GetBytes($html)
@@ -195,9 +203,10 @@ if ($Serve) {
         function Get-HtmlText([string]$s) { [Net.WebUtility]::HtmlEncode($s) }
         # параметры запроса в UTF-8 (HttpListener по умолчанию декодирует не в UTF-8 — ломает кириллицу)
         function Get-Q($req, [string]$name) {
-            foreach ($kv in $req.Url.Query.TrimStart('?').Split('&')) {
+            # RawUrl — сырая строка: старый .NET на Server 2016 частично раскодирует Url.Query (%26 -> &) и рвёт ссылку
+            foreach ($kv in ($req.RawUrl -replace '^[^?]*\??', '').Split('&')) {
                 $k, $v = $kv.Split('=', 2)
-                if ($k -eq $name) { return [Uri]::UnescapeDataString(("$v").Replace('+', ' ')) }
+                if ($k -eq $name) { return [Net.WebUtility]::UrlDecode("$v") }
             }
             ''
         }
@@ -207,6 +216,13 @@ if ($Serve) {
             $opts = ($pls | ForEach-Object { "<option value=""$(Get-HtmlText $_.title)"">$(Get-HtmlText $_.id)</option>" }) -join ''
             if (-not $pl) { $pl = 'YouTube' }
             $bm = "javascript:location='http://$hostName/?url='+encodeURIComponent(location.href)"
+            if (Test-Path $Cookies) {
+                $cookieState = '<b style="color:#4c4">загружены</b> (' + (Get-Item $Cookies).LastWriteTime.ToString('dd.MM HH:mm') + ')'
+                $cookieOpen = ''
+            } else {
+                $cookieState = '<b style="color:#e55">нет</b> &mdash; без них YouTube может требовать вход (&laquo;not a bot&raquo;)'
+                $cookieOpen = ' open'
+            }
             @"
 <!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>YouTube → foobar</title><style>
@@ -228,6 +244,10 @@ small{color:#888}</style></head><body>
 <label><input type="checkbox" name="play" value="1" checked> сразу играть</label></div>
 <button type="submit">Добавить</button></form>
 $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
+<details$cookieOpen><summary>Cookies YouTube: $cookieState</summary>
+<form action="/cookies" method="post"><small>Вставь содержимое cookies.txt (формат Netscape) из браузера, где ты вошёл в YouTube:</small>
+<textarea name="c" rows="6" style="width:100%;box-sizing:border-box;background:#0f1115;color:#ccc;border:1px solid #444;border-radius:8px;font:12px monospace" placeholder="# Netscape HTTP Cookie File"></textarea>
+<button type="submit" style="background:#456">Сохранить cookies</button></form></details>
 <p><small>Закладка: перетащи на панель закладок → на странице YouTube нажми её, ссылка подставится сама:</small><br>
 <a class="bm" href="$bm">▶ в foobar</a></p>
 </body></html>
@@ -241,7 +261,9 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
             $key = "$fmt|$id"
             $c = $Cache[$key]
             if ($c -and $c.Until -gt (Get-Date)) { return $c.Url }
-            $psi = New-Object Diagnostics.ProcessStartInfo $YtDlp, "$YtArgs --no-playlist -g -f `"$fmt`" `"https://www.youtube.com/watch?v=$id`""
+            $ya = $YtArgs
+            if ((Test-Path $Cookies) -and $ya -notmatch '--cookies') { $ya += " --cookies `"$Cookies`"" }
+            $psi = New-Object Diagnostics.ProcessStartInfo $YtDlp, "$ya --no-playlist -g -f `"$fmt`" `"https://www.youtube.com/watch?v=$id`""
             $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
             $p = [Diagnostics.Process]::Start($psi)
             $out = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
@@ -261,6 +283,22 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
                 Send-Html $res (Get-Page $hostName '' (Get-Q $req 'url') '')
                 return
             }
+            if ($seg[0] -eq 'cookies' -and $req.HttpMethod -eq 'POST') {
+                $body = (New-Object IO.StreamReader($req.InputStream, [Text.Encoding]::UTF8)).ReadToEnd()
+                $c = ''
+                foreach ($kv in $body.Split('&')) { $k, $v = $kv.Split('=', 2); if ($k -eq 'c') { $c = [Net.WebUtility]::UrlDecode("$v") } }
+                $ok = @($c -split "`r?`n" | Where-Object { $_ -match '^(#HttpOnly_)?\.?(www\.)?(youtube|google)\.com\t' }).Count
+                if ($ok -lt 3) {
+                    $m = 'Не похоже на cookies.txt с YouTube (нужен формат Netscape, строки с .youtube.com).'
+                } else {
+                    [IO.File]::WriteAllText($Cookies, ($c -replace "`r?`n", "`n"), (New-Object Text.UTF8Encoding $false))
+                    $Cache.Clear()
+                    Log "web  $($req.RemoteEndPoint.Address)  cookies обновлены ($ok строк)"
+                    $m = "Cookies сохранены ($ok строк YouTube/Google). Можно добавлять ссылки."
+                }
+                Send-Html $res (Get-Page $hostName $m '' '')
+                return
+            }
             if ($seg[0] -eq 'add') {
                 $url  = "$((Get-Q $req 'url'))".Trim()
                 $pl   = "$((Get-Q $req 'pl'))".Trim()
@@ -272,12 +310,14 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
                 if ($pl -notmatch '^[\w \-\.]{1,60}$') {
                     Send-Html $res (Get-Page $hostName 'Имя плейлиста: только буквы, цифры, пробел, - _ .' $url $pl); return
                 }
-                $a = "-NoProfile -ExecutionPolicy Bypass -File `"$Self`" `"$url`" -Playlist `"$pl`""
+                # ссылку и плейлист передаём через переменные окружения — без кавычек в командной строке
+                $a = "-NoProfile -ExecutionPolicy Bypass -File `"$Self`" @env -Playlist @env -Port $($req.LocalEndPoint.Port)"
                 if ((Get-Q $req 'replace') -eq '1') { $a += ' -Replace' }
                 if ((Get-Q $req 'play') -eq '1')    { $a += ' -Play' }
                 Log "web  $($req.RemoteEndPoint.Address)  $url -> $pl"
                 $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', $a
                 $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+                $psi.EnvironmentVariables['FBYT_URL'] = $url; $psi.EnvironmentVariables['FBYT_PL'] = $pl
                 $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
                 $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
                 $p = [Diagnostics.Process]::Start($psi)
@@ -336,7 +376,7 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
     while ($listener.IsListening) {
         $ctx = $listener.GetContext()
         $ps = [powershell]::Create(); $ps.RunspacePool = $pool
-        [void]$ps.AddScript($handler).AddArgument($ctx).AddArgument($YtDlp).AddArgument($Ffmpeg).AddArgument($ytArgs).AddArgument($cache).AddArgument($LogFile).AddArgument($PSCommandPath).AddArgument($Foobar)
+        [void]$ps.AddScript($handler).AddArgument($ctx).AddArgument($YtDlp).AddArgument($Ffmpeg).AddArgument($ytArgs).AddArgument($cache).AddArgument($LogFile).AddArgument($PSCommandPath).AddArgument($Foobar).AddArgument($Cookies)
         [void]$jobs.Add(@{ PS = $ps; H = $ps.BeginInvoke() })
         foreach ($j in @($jobs | Where-Object { $_.H.IsCompleted })) {
             try { $j.PS.EndInvoke($j.H) | Out-Null } catch {}
