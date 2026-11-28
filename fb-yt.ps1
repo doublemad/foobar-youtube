@@ -46,6 +46,7 @@ param(
     [Parameter(ParameterSetName = 'Setup')] [switch]$Setup,
     [Parameter(ParameterSetName = 'Serve')] [switch]$Serve,
     [Parameter(ParameterSetName = 'Update')] [switch]$Update,
+    [Parameter(ParameterSetName = 'Auth')] [switch]$FoobarLogin,
     [string]$Foobar = 'http://127.0.0.1:8880',
     [int]$Port = 8899,
     [pscredential]$Credential
@@ -64,6 +65,7 @@ $YtDlp    = Join-Path $Bin 'yt-dlp.exe'
 $Deno     = Join-Path $Bin 'deno.exe'
 $Ffmpeg   = Join-Path $Bin 'ffmpeg.exe'
 $LogFile  = Join-Path $Root 'fb-yt.log'
+$AuthFile = Join-Path $Root 'beefweb-auth.txt'
 $Cookies  = Join-Path $Root 'cookies.txt'   # cookies YouTube — против "Sign in to confirm you are not a bot"
 $TaskName = 'foobar-youtube-proxy'
 
@@ -99,9 +101,41 @@ function Get-File([string]$From, [string]$To) {
 }
 
 # ---------------------------------------------------------------- beefweb API
+# Логин beefweb: -Credential или файл beefweb-auth.txt ("логин:пароль", доступ только админам и SYSTEM).
+# Заголовок Basic шлём сразу: beefweb не присылает запрос авторизации, и -Credential не срабатывает.
+function Get-FbHeaders {
+    $pair = $null
+    if ($Credential) { $pair = $Credential.UserName + ':' + $Credential.GetNetworkCredential().Password }
+    elseif (Test-Path $AuthFile) { $pair = ([IO.File]::ReadAllText($AuthFile, [Text.Encoding]::UTF8)).Trim() }
+    if ($pair) { @{ Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair)) } }
+}
+
+function Test-FbAuth {
+    try { Invoke-Fb GET '/playlists' | Out-Null; 'ok' }
+    catch {
+        if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 401) { 'auth' }
+        else { "error: $($_.Exception.Message)" }
+    }
+}
+
+function Set-FbLogin {
+    Write-Host ''
+    Write-Host "Beefweb ($Foobar) просит логин и пароль — те же, что в foobar: Preferences > Tools > Beefweb Remote Control." -ForegroundColor Yellow
+    $user = Read-Host 'Логин beefweb'
+    $pass = Read-Host 'Пароль beefweb' -AsSecureString
+    $plain = (New-Object Net.NetworkCredential('', $pass)).Password
+    [IO.File]::WriteAllText($AuthFile, "${user}:$plain", (New-Object Text.UTF8Encoding $false))
+    # доступ к файлу только администраторам и SYSTEM (SID — чтобы работало на русской Windows)
+    icacls $AuthFile /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' | Out-Null
+    $r = Test-FbAuth
+    if ($r -eq 'ok') { Write-Log 'Логин beefweb сохранён и работает.' }
+    else { Write-Log "Логин beefweb сохранён, но foobar ответил: $r. Повтори: .\fb-yt.ps1 -FoobarLogin" }
+}
+
 function Invoke-Fb([string]$Method, [string]$Path, $Body = $null) {
     $p = @{ Method = $Method; Uri = "$Foobar/api$Path"; UseBasicParsing = $true; TimeoutSec = 60 }
-    if ($Credential) { $p.Credential = $Credential }
+    $h = Get-FbHeaders
+    if ($h) { $p.Headers = $h }
     if ($null -ne $Body) {
         $p.ContentType = 'application/json; charset=utf-8'
         $p.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 5 -Compress))
@@ -120,6 +154,9 @@ function Get-FbPlaylist([string]$Name) {
     if (-not $pl) { throw "Не удалось найти/создать плейлист '$Name'" }
     $pl
 }
+
+# ---------------------------------------------------------------- -FoobarLogin
+if ($FoobarLogin) { Set-FbLogin; return }
 
 # ---------------------------------------------------------------- -Setup
 if ($Setup) {
@@ -154,6 +191,12 @@ if ($Setup) {
     }
 
     Write-Log ("yt-dlp: " + (Invoke-Exe $YtDlp '--version')[0])
+
+    switch -Wildcard (Test-FbAuth) {
+        'ok'   { Write-Log 'foobar (beefweb) отвечает.' }
+        'auth' { Set-FbLogin }
+        default { Write-Log "ВНИМАНИЕ: foobar (beefweb) на $Foobar не отвечает: $_" }
+    }
 
     $act = New-ScheduledTaskAction -Execute 'powershell.exe' `
         -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Serve -Port $Port"
@@ -212,7 +255,9 @@ if ($Serve) {
         }
 
         function Get-Page([string]$hostName, [string]$msg, [string]$url, [string]$pl) {
-            $pls = try { (Invoke-RestMethod "$Foobar/api/playlists" -UseBasicParsing -TimeoutSec 5).playlists } catch { @() }
+            $fbh = @{}
+            if (Test-Path $AuthFile) { $fbh.Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(([IO.File]::ReadAllText($AuthFile, [Text.Encoding]::UTF8)).Trim())) }
+            $pls = try { (Invoke-RestMethod "$Foobar/api/playlists" -Headers $fbh -UseBasicParsing -TimeoutSec 5).playlists } catch { @() }
             $opts = ($pls | ForEach-Object { "<option value=""$(Get-HtmlText $_.title)"">$(Get-HtmlText $_.id)</option>" }) -join ''
             if (-not $pl) { $pl = 'YouTube' }
             $bm = "javascript:location='http://$hostName/?url='+encodeURIComponent(location.href)"
@@ -412,6 +457,11 @@ $items = @($items)
 if (-not $items.Count) { throw 'yt-dlp ничего не нашёл по этой ссылке (обнови: .\fb-yt.ps1 -Update)' }
 Write-Log ("Найдено: {0} (live: {1})" -f $items.Count, @($items | Where-Object { $_ -like '*/live/*' }).Count)
 
+$fbState = Test-FbAuth
+if ($fbState -eq 'auth') {
+    throw "foobar (beefweb) требует логин и пароль. На сервере в PowerShell от администратора выполни:  powershell -ep Bypass -f $PSCommandPath -FoobarLogin"
+}
+if ($fbState -ne 'ok') { throw "foobar (beefweb) на $Foobar не отвечает: $fbState" }
 $pl = Get-FbPlaylist $Playlist
 if ($Replace) { Invoke-Fb POST "/playlists/$($pl.id)/clear" | Out-Null; $start = 0 }
 else { $start = [int]$pl.itemCount }
