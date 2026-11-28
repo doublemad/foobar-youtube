@@ -140,7 +140,10 @@ function Invoke-Fb([string]$Method, [string]$Path, $Body = $null) {
         $p.ContentType = 'application/json; charset=utf-8'
         $p.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 5 -Compress))
     }
-    Invoke-RestMethod @p
+    # Invoke-RestMethod в PS 5.1 читает ответ без charset как Latin-1 и портит кириллицу — декодируем сами
+    $r = Invoke-WebRequest @p
+    $txt = [Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray())
+    if ($txt.Trim()) { $txt | ConvertFrom-Json }
 }
 
 function Get-FbPlaylist([string]$Name) {
@@ -235,6 +238,7 @@ if ($Update) {
 if ($Serve) {
     $handler = {
         param($ctx, $YtDlp, $Ffmpeg, $YtArgs, $Cache, $LogFile, $Self, $Foobar, $Cookies)
+        $AuthFile = Join-Path (Split-Path $Cookies) 'beefweb-auth.txt'   # в runspace переменные скрипта не видны
 
         function Send-Html($res, [string]$html) {
             $b = [Text.Encoding]::UTF8.GetBytes($html)
@@ -257,7 +261,10 @@ if ($Serve) {
         function Get-Page([string]$hostName, [string]$msg, [string]$url, [string]$pl) {
             $fbh = @{}
             if (Test-Path $AuthFile) { $fbh.Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(([IO.File]::ReadAllText($AuthFile, [Text.Encoding]::UTF8)).Trim())) }
-            $pls = try { (Invoke-RestMethod "$Foobar/api/playlists" -Headers $fbh -UseBasicParsing -TimeoutSec 5).playlists } catch { @() }
+            $pls = try {
+                $r = Invoke-WebRequest "$Foobar/api/playlists" -Headers $fbh -UseBasicParsing -TimeoutSec 5
+                ([Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray()) | ConvertFrom-Json).playlists
+            } catch { @() }
             $opts = ($pls | ForEach-Object { "<option value=""$(Get-HtmlText $_.title)"">$(Get-HtmlText $_.id)</option>" }) -join ''
             if (-not $pl) { $pl = 'YouTube' }
             $bm = "javascript:location='http://$hostName/?url='+encodeURIComponent(location.href)"
@@ -358,7 +365,7 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
                     Send-Html $res (Get-Page $hostName 'Имя плейлиста: только буквы, цифры, пробел, - _ .' $url $pl); return
                 }
                 # ссылку и плейлист передаём через переменные окружения — без кавычек в командной строке
-                $a = "-NoProfile -ExecutionPolicy Bypass -File `"$Self`" @env -Playlist @env -Port $($req.LocalEndPoint.Port)"
+                $a = "-NoProfile -ExecutionPolicy Bypass -File `"$Self`" @env -Playlist @env -Port $($req.LocalEndPoint.Port) -Foobar `"$Foobar`""
                 if ((Get-Q $req 'replace') -eq '1') { $a += ' -Replace' }
                 if ((Get-Q $req 'play') -eq '1')    { $a += ' -Play' }
                 Log "web  $($req.RemoteEndPoint.Address)  $url -> $pl"
