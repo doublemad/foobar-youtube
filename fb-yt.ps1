@@ -43,6 +43,7 @@ param(
     [Parameter(ParameterSetName = 'Add')] [string]$Playlist = 'YouTube',
     [Parameter(ParameterSetName = 'Add')] [switch]$Replace,
     [Parameter(ParameterSetName = 'Add')] [switch]$Play,
+    [Parameter(ParameterSetName = 'Add')] [int]$Max = 50,     # сколько треков брать из плейлиста/микса (0 = все)
     [Parameter(ParameterSetName = 'Setup')] [switch]$Setup,
     [Parameter(ParameterSetName = 'Serve')] [switch]$Serve,
     [Parameter(ParameterSetName = 'Update')] [switch]$Update,
@@ -293,7 +294,9 @@ small{color:#888}</style></head><body>
 <label>Плейлист foobar</label>
 <input type="text" name="pl" value="$(Get-HtmlText $pl)" list="pls"><datalist id="pls">$opts</datalist>
 <div class="row"><label><input type="checkbox" name="replace" value="1"> очистить плейлист</label>
-<label><input type="checkbox" name="play" value="1" checked> сразу играть</label></div>
+<label><input type="checkbox" name="play" value="1" checked> сразу играть</label>
+<label>треков: <input type="number" name="max" value="50" min="0" max="1000" style="width:70px;padding:6px;border-radius:6px;border:1px solid #444;background:#0f1115;color:#fff"></label></div>
+<small>Треков: сколько брать из плейлиста или микса (0 = все). Микс YouTube почти бесконечный, 50 хватает надолго.</small><br><br>
 <button type="submit">Добавить</button></form>
 $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
 <details$cookieOpen><summary>Cookies YouTube: $cookieState</summary>
@@ -368,6 +371,7 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
                 $a = "-NoProfile -ExecutionPolicy Bypass -File `"$Self`" @env -Playlist @env -Port $($req.LocalEndPoint.Port) -Foobar `"$Foobar`""
                 if ((Get-Q $req 'replace') -eq '1') { $a += ' -Replace' }
                 if ((Get-Q $req 'play') -eq '1')    { $a += ' -Play' }
+                $mx = 0; if ([int]::TryParse((Get-Q $req 'max'), [ref]$mx) -and $mx -ge 0 -and $mx -le 1000) { $a += " -Max $mx" }
                 Log "web  $($req.RemoteEndPoint.Address)  $url -> $pl"
                 $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', $a
                 $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
@@ -447,7 +451,8 @@ try { Invoke-WebRequest "http://127.0.0.1:$Port/" -UseBasicParsing -TimeoutSec 3
 }
 
 Write-Log "Разбираю $Url"
-$lines = Invoke-Exe $YtDlp ((Get-YtArgs) + " --flat-playlist --print `"%(id)s`t%(live_status)s`t%(title)s`" `"$Url`"")
+$limit = if ($Max -gt 0) { " --playlist-end $Max" } else { '' }
+$lines = Invoke-Exe $YtDlp ((Get-YtArgs) + "$limit --flat-playlist --print `"%(id)s`t%(live_status)s`t%(title)s`" `"$Url`"")
 
 $items = foreach ($l in $lines) {
     $id, $live, $title = $l -split "`t", 3
@@ -473,13 +478,19 @@ $pl = Get-FbPlaylist $Playlist
 if ($Replace) { Invoke-Fb POST "/playlists/$($pl.id)/clear" | Out-Null; $start = 0 }
 else { $start = [int]$pl.itemCount }
 
-for ($i = 0; $i -lt $items.Count; $i += 100) {
-    $chunk = $items[$i..([Math]::Min($i + 99, $items.Count - 1))]
-    Invoke-Fb POST "/playlists/$($pl.id)/items/add" @{ items = @($chunk); async = $false } | Out-Null
-}
-Write-Log "Добавлено в '$($pl.title)' ($($pl.id))"
-
+# foobar при добавлении открывает каждый трек (через прокси это ~3-5 с на трек).
+# Поэтому первый трек добавляем с ожиданием и сразу включаем, остальные — в фоне (async).
+Invoke-Fb POST "/playlists/$($pl.id)/items/add" @{ items = @($items[0]); async = $false } | Out-Null
 if ($Play) {
     Invoke-Fb POST "/player/play/$($pl.id)/$start" | Out-Null
-    Write-Log 'Играет.'
+    Write-Log 'Играет первый трек.'
 }
+if ($items.Count -gt 1) {
+    $rest = $items[1..($items.Count - 1)]
+    for ($i = 0; $i -lt $rest.Count; $i += 100) {
+        $chunk = $rest[$i..([Math]::Min($i + 99, $rest.Count - 1))]
+        Invoke-Fb POST "/playlists/$($pl.id)/items/add" @{ items = @($chunk); async = $true } | Out-Null
+    }
+    Write-Log "Остальные $($rest.Count) foobar добавит в фоне (несколько секунд на трек) — окно «Processing Files» можно не ждать."
+}
+Write-Log "Плейлист: '$($pl.title)' ($($pl.id))"
