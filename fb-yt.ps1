@@ -271,7 +271,7 @@ if ($Serve) {
             $bm = "javascript:location='http://$hostName/?url='+encodeURIComponent(location.href)"
             if (Test-Path $Cookies) {
                 $ck = [IO.File]::ReadAllText($Cookies)
-                if ($ck -match "\tLOGIN_INFO\t" -and $ck -match "\tSAPISID\t") {
+                if ($ck -match "\tLOGIN_INFO\t" -and $ck -match "\t(SAPISID|__Secure-3PAPISID)\t") {
                     $cookieState = '<b style="color:#4c4">загружены</b> (' + (Get-Item $Cookies).LastWriteTime.ToString('dd.MM HH:mm') + ')'
                     $cookieOpen = ''
                 } else {
@@ -376,7 +376,10 @@ $(if ($msg) { "<pre>$(Get-HtmlText $msg)</pre>" })
                 foreach ($kv in $body.Split('&')) { $k, $v = $kv.Split('=', 2); if ($k -eq 'c') { $c = [Net.WebUtility]::UrlDecode("$v") } }
                 $ok = @($c -split "`r?`n" | Where-Object { $_ -match '^(#HttpOnly_)?\.?(www\.)?(youtube|google)\.com\t' }).Count
                 $names = @($c -split "`r?`n" | Where-Object { $_ -match "\t" } | ForEach-Object { ($_ -split "`t")[5] })
-                $missing = @('LOGIN_INFO', 'SAPISID' | Where-Object { $names -notcontains $_ })
+                # новый Chrome вместо SAPISID отдаёт __Secure-3PAPISID — yt-dlp понимает оба
+                $missing = @()
+                if ($names -notcontains 'LOGIN_INFO') { $missing += 'LOGIN_INFO' }
+                if ($names -notcontains 'SAPISID' -and $names -notcontains '__Secure-3PAPISID') { $missing += 'SAPISID / __Secure-3PAPISID' }
                 if ($ok -lt 3) {
                     $m = 'Не похоже на cookies.txt с YouTube (нужен формат Netscape, строки с .youtube.com).'
                 } elseif ($missing.Count) {
